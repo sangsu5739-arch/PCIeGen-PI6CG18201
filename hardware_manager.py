@@ -39,6 +39,8 @@ class HardwareManager(QObject):
         self._channel: str = "A"
         self._slave_address: int = self.DEFAULT_SLAVE_ADDRESS
         self._i2c_delay_sec: float = 0.00002
+        self._batch_buf: Optional[bytearray] = None
+        self._batch_reads: int = 0
 
     @property
     def is_connected(self) -> bool:
@@ -145,6 +147,29 @@ class HardwareManager(QObject):
             raise RuntimeError("FTDI handle이 없습니다.")
         return bytes(self._ft.read(length))
 
+    # ── 배치 MPSSE 버퍼링 ──
+
+    def _batch_begin(self) -> None:
+        """MPSSE 명령 배치 수집 시작"""
+        self._batch_buf = bytearray()
+        self._batch_reads = 0
+
+    def _batch_flush(self) -> bytes:
+        """수집된 MPSSE 명령을 한번에 전송하고 응답을 반환"""
+        buf = bytes(self._batch_buf)
+        reads = self._batch_reads
+        self._batch_buf = None
+        self._batch_reads = 0
+        if buf:
+            self._mpsse_write(buf)
+        if reads > 0:
+            return self._mpsse_read(reads)
+        return b""
+
+    @property
+    def _batching(self) -> bool:
+        return self._batch_buf is not None
+
     def _set_lines(self, scl_high: bool, sda_high: bool) -> None:
         if self._ft is None:
             raise RuntimeError("장치가 연결되어 있지 않습니다.")
@@ -162,8 +187,12 @@ class HardwareManager(QObject):
         else:
             direction |= self._PIN_SDA
 
-        self._mpsse_write(bytes([0x80, value & 0xFF, direction & 0xFF]))
-        time.sleep(self._i2c_delay_sec)
+        cmd = bytes([0x80, value & 0xFF, direction & 0xFF])
+        if self._batching:
+            self._batch_buf.extend(cmd)
+        else:
+            self._mpsse_write(cmd)
+            time.sleep(self._i2c_delay_sec)
 
     def _read_pins(self) -> int:
         self._mpsse_write(b"\x81\x87")
@@ -171,6 +200,14 @@ class HardwareManager(QObject):
         if not data:
             raise RuntimeError("MPSSE pin read 실패")
         return data[0]
+
+    def _enqueue_read_pins(self) -> None:
+        """배치 모드에서 핀 읽기 요청을 큐에 추가"""
+        if self._batching:
+            self._batch_buf.extend(b"\x81\x87")
+            self._batch_reads += 1
+        else:
+            raise RuntimeError("배치 모드가 아닙니다.")
 
     def _configure_mpsse(self) -> None:
         if self._ft is None:
@@ -300,16 +337,42 @@ class HardwareManager(QObject):
         return bit
 
     def _i2c_write_byte(self, value: int) -> bool:
+        """1바이트 쓰기 + ACK 읽기 (배치 최적화)"""
+        self._batch_begin()
+        # 8비트 쓰기
         for b in range(7, -1, -1):
-            self._i2c_write_bit((value >> b) & 0x1)
-        ack = self._i2c_read_bit()
-        return ack == 0
+            high = bool((value >> b) & 0x1)
+            self._set_lines(scl_high=False, sda_high=high)
+            self._set_lines(scl_high=True, sda_high=high)
+            self._set_lines(scl_high=False, sda_high=high)
+        # ACK 읽기: SDA를 해제(high)하고 클럭 펄스 후 읽기
+        self._set_lines(scl_high=False, sda_high=True)
+        self._set_lines(scl_high=True, sda_high=True)
+        self._enqueue_read_pins()
+        self._set_lines(scl_high=False, sda_high=True)
+        resp = self._batch_flush()
+        ack_bit = 1 if (resp[0] & self._PIN_SDA) else 0
+        return ack_bit == 0
 
     def _i2c_read_byte(self, ack: bool) -> int:
-        val = 0
+        """1바이트 읽기 + ACK/NACK 쓰기 (배치 최적화)"""
+        self._batch_begin()
+        # 8비트 읽기: SDA 해제, 클럭 펄스마다 핀 읽기
         for _ in range(8):
-            val = (val << 1) | self._i2c_read_bit()
-        self._i2c_write_bit(0 if ack else 1)
+            self._set_lines(scl_high=False, sda_high=True)
+            self._set_lines(scl_high=True, sda_high=True)
+            self._enqueue_read_pins()
+            self._set_lines(scl_high=False, sda_high=True)
+        # ACK/NACK 쓰기
+        ack_high = not ack  # ACK=SDA Low, NACK=SDA High
+        self._set_lines(scl_high=False, sda_high=ack_high)
+        self._set_lines(scl_high=True, sda_high=ack_high)
+        self._set_lines(scl_high=False, sda_high=ack_high)
+        resp = self._batch_flush()
+        val = 0
+        for i in range(8):
+            bit = 1 if (resp[i] & self._PIN_SDA) else 0
+            val = (val << 1) | bit
         return val
 
     def _i2c_write_transaction(self, payload: bytes) -> None:

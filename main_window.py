@@ -838,6 +838,29 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("🔴 연결 해제됨")
         self._append_log("[이벤트] FTDI 연결 해제")
 
+    _MSGBOX_STYLESHEET = """
+        QMessageBox {
+            background-color: #f7f9fc;
+        }
+        QMessageBox QLabel {
+            color: #111111;
+            font-size: 13px;
+        }
+        QMessageBox QPushButton {
+            min-width: 92px;
+            min-height: 30px;
+            border-radius: 6px;
+            border: 1px solid #6a8cc7;
+            background-color: #e9f1ff;
+            color: #111111;
+            font-weight: 600;
+            padding: 4px 10px;
+        }
+        QMessageBox QPushButton:hover {
+            background-color: #dbe9ff;
+        }
+    """
+
     def _show_connection_dialog(self, info: str) -> None:
         box = QMessageBox(self)
         box.setWindowTitle("FTDI 연결")
@@ -846,30 +869,7 @@ class MainWindow(QMainWindow):
         box.setText(f"SN {serial} 연결됨")
         box.setInformativeText("FTDI 장치 연결이 완료되었습니다.")
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
-        box.setStyleSheet(
-            """
-            QMessageBox {
-                background-color: #f7f9fc;
-            }
-            QMessageBox QLabel {
-                color: #111111;
-                font-size: 13px;
-            }
-            QMessageBox QPushButton {
-                min-width: 92px;
-                min-height: 30px;
-                border-radius: 6px;
-                border: 1px solid #6a8cc7;
-                background-color: #e9f1ff;
-                color: #111111;
-                font-weight: 600;
-                padding: 4px 10px;
-            }
-            QMessageBox QPushButton:hover {
-                background-color: #dbe9ff;
-            }
-            """
-        )
+        box.setStyleSheet(self._MSGBOX_STYLESHEET)
         box.exec()
 
     def _show_scan_dialog(self, device_count: int, first_serial: Optional[str]) -> None:
@@ -885,30 +885,7 @@ class MainWindow(QMainWindow):
             box.setText("디바이스 없음")
             box.setInformativeText("스캔 결과 연결 가능한 장치를 찾지 못했습니다.")
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
-        box.setStyleSheet(
-            """
-            QMessageBox {
-                background-color: #f7f9fc;
-            }
-            QMessageBox QLabel {
-                color: #111111;
-                font-size: 13px;
-            }
-            QMessageBox QPushButton {
-                min-width: 92px;
-                min-height: 30px;
-                border-radius: 6px;
-                border: 1px solid #6a8cc7;
-                background-color: #e9f1ff;
-                color: #111111;
-                font-weight: 600;
-                padding: 4px 10px;
-            }
-            QMessageBox QPushButton:hover {
-                background-color: #dbe9ff;
-            }
-            """
-        )
+        box.setStyleSheet(self._MSGBOX_STYLESHEET)
         box.exec()
 
     @Slot(str)
@@ -1167,6 +1144,8 @@ class MainWindow(QMainWindow):
         try:
             if text.startswith("0x") or text.startswith("0X"):
                 value = int(text, 16)
+            elif text.isdigit():
+                value = int(text, 10)
             else:
                 value = int(text, 16)
             if 0 <= value <= 0xFF:
@@ -1258,9 +1237,11 @@ class MainWindow(QMainWindow):
     # 로그
     # ══════════════════════════════════════════
 
+    _MAX_LOG_BLOCKS = 5000
+
     @Slot(str)
     def _append_log(self, message: str) -> None:
-        """로그 항목 추가"""
+        """로그 항목 추가 (최대 _MAX_LOG_BLOCKS 블록 유지)"""
         # 색상 코딩
         if "[오류]" in message or "오류" in message:
             color = "#ff6666"
@@ -1277,6 +1258,15 @@ class MainWindow(QMainWindow):
 
         html = f'<span style="color:{color};">{message}</span>'
         self._log_text.append(html)
+
+        # 로그가 한도를 초과하면 오래된 항목부터 제거
+        doc = self._log_text.document()
+        while doc.blockCount() > self._MAX_LOG_BLOCKS:
+            cursor = self._log_text.textCursor()
+            cursor.movePosition(cursor.MoveOperation.Start)
+            cursor.select(cursor.SelectionType.BlockUnderCursor)
+            cursor.removeSelectedText()
+            cursor.deleteChar()  # 줄바꿈 제거
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._save_ui_settings()

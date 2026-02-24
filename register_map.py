@@ -216,7 +216,6 @@ class RegisterMap(QObject):
         else:
             self.set_field("SS_SW_CTRL", 1, emit=False)
             self.set_field("SS_MODE", value, emit=False)
-        self.full_map_changed.emit()
 
     @property
     def slew_rate_coarse(self) -> int:
@@ -231,7 +230,6 @@ class RegisterMap(QObject):
             raise ValueError(f"값 범위 초과: {value} (max 3)")
         self.set_field("SLEW_Q0", value & 0x1, emit=False)
         self.set_field("SLEW_Q1", (value >> 1) & 0x1, emit=False)
-        self.full_map_changed.emit()
 
     @property
     def slew_rate_fine(self) -> int:
@@ -239,7 +237,7 @@ class RegisterMap(QObject):
 
     @slew_rate_fine.setter
     def slew_rate_fine(self, value: int) -> None:
-        self.set_field("REF_SLEW", value)
+        self.set_field("REF_SLEW", value, emit=False)
 
     @property
     def slew_rate_combined(self) -> int:
