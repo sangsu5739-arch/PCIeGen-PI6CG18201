@@ -27,9 +27,51 @@ class HardwareManager(QObject):
     VALID_SLAVE_ADDRESSES = (0x68, 0x6A)
     DEFAULT_SLAVE_ADDRESS = 0x68
 
-    _PIN_SCL = 0x01  # AD0
-    _PIN_SDA = 0x02  # AD1
+    # ── FTDI ADBUS GPIO 핀맵 (FT4232H Channel A/B Low Byte) ──
+    # MPSSE 모드에서 AD0~AD7은 Low Byte GPIO로 매핑됨
+    _PIN0_SK  = 1 << 0   # AD0 — SCL (MPSSE clock output)
+    _PIN1_DO  = 1 << 1   # AD1 — SDA (MPSSE data out, I2C 양방향 데이터)
+    _PIN2_DI  = 1 << 2   # AD2 — SDA input (MPSSE data in, 3-wire 구성 시 사용)
+    _PIN3_CS  = 1 << 3   # AD3 — Chip Select (미사용)
+    _PIN4_GP0 = 1 << 4   # AD4 — GPIOL0 (미사용)
+    _PIN5_GP1 = 1 << 5   # AD5 — GPIOL1 (미사용)
+    _PIN6_GP2 = 1 << 6   # AD6 — GPIOL2 (미사용)
+    _PIN7_GP3 = 1 << 7   # AD7 — GPIOL3 (미사용)
+
+    # I2C 신호 별칭
+    _PIN_SCL = _PIN0_SK   # I2C Clock
+    _PIN_SDA = _PIN1_DO   # I2C Data (bidirectional)
+    _PIN_SDA_IN = _PIN2_DI  # I2C Data In (3-wire 읽기 전용)
+
     _PURGE_RXTX = 3
+
+    # ── MPSSE Opcodes ──
+    #
+    # SET_BITS_LOW (0x80): Low Byte GPIO 출력값/방향 설정
+    #   형식: [0x80, Value, Direction]
+    #   - Value:     핀별 출력 레벨 (1=High, 0=Low)
+    #   - Direction: 핀별 입출력 방향 (1=Output, 0=Input)
+    #   I2C에서는 START/STOP 조건 생성 및 SDA 방향 전환에 사용
+    #
+    # READ_BITS_LOW (0x81): Low Byte GPIO 현재 핀 상태 읽기
+    #   형식: [0x81]  →  응답 1바이트 (각 비트 = 핀 레벨)
+    #   I2C에서는 버스 상태 확인, 디버깅 용도로 사용 가능
+    #
+    _MPSSE_SET_BITS_LOW  = 0x80  # GPIO Low Byte 출력 설정
+    _MPSSE_READ_BITS_LOW = 0x81  # GPIO Low Byte 입력 읽기
+    _MPSSE_SEND_IMMEDIATE = 0x87  # 즉시 USB 응답 전송
+
+    # 시프트 엔진: 데이터 클럭 전송/수신 (하드웨어 자동 클럭 생성)
+    _MPSSE_DATA_OUT_BYTES_NEG = 0x11  # Byte 출력, falling edge, MSB first
+    _MPSSE_DATA_OUT_BITS_POS  = 0x12  # Bit 출력, rising edge, MSB first
+    _MPSSE_DATA_IN_BYTES_POS  = 0x20  # Byte 입력, rising edge, MSB first
+    _MPSSE_DATA_IN_BITS_POS   = 0x22  # Bit 입력, rising edge, MSB first
+
+    # ── I2C GPIO 방향 마스크 ──
+    # SDA output: SCL=output, SDA=output (direction bits set)
+    _I2C_DIR_SDA_OUT = _PIN_SCL | _PIN_SDA  # 0x03
+    # SDA input: SCL=output only (SDA tri-state for slave response)
+    _I2C_DIR_SDA_IN = _PIN_SCL               # 0x01
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -38,9 +80,6 @@ class HardwareManager(QObject):
         self._serial_number: str = ""
         self._channel: str = "A"
         self._slave_address: int = self.DEFAULT_SLAVE_ADDRESS
-        self._i2c_delay_sec: float = 0.00002
-        self._batch_buf: Optional[bytearray] = None
-        self._batch_reads: int = 0
 
     @property
     def is_connected(self) -> bool:
@@ -147,67 +186,19 @@ class HardwareManager(QObject):
             raise RuntimeError("FTDI handle이 없습니다.")
         return bytes(self._ft.read(length))
 
-    # ── 배치 MPSSE 버퍼링 ──
-
-    def _batch_begin(self) -> None:
-        """MPSSE 명령 배치 수집 시작"""
-        self._batch_buf = bytearray()
-        self._batch_reads = 0
-
-    def _batch_flush(self) -> bytes:
-        """수집된 MPSSE 명령을 한번에 전송하고 응답을 반환"""
-        buf = bytes(self._batch_buf)
-        reads = self._batch_reads
-        self._batch_buf = None
-        self._batch_reads = 0
-        if buf:
-            self._mpsse_write(buf)
-        if reads > 0:
-            return self._mpsse_read(reads)
-        return b""
-
-    @property
-    def _batching(self) -> bool:
-        return self._batch_buf is not None
+    # ── GPIO 제어 ──
 
     def _set_lines(self, scl_high: bool, sda_high: bool) -> None:
+        """GPIO를 이용해 SCL/SDA 라인 설정 (START/STOP 조건 등에 사용)"""
         if self._ft is None:
             raise RuntimeError("장치가 연결되어 있지 않습니다.")
-
         value = 0
-        direction = 0
-
         if scl_high:
             value |= self._PIN_SCL
-        else:
-            direction |= self._PIN_SCL
-
         if sda_high:
             value |= self._PIN_SDA
-        else:
-            direction |= self._PIN_SDA
-
-        cmd = bytes([0x80, value & 0xFF, direction & 0xFF])
-        if self._batching:
-            self._batch_buf.extend(cmd)
-        else:
-            self._mpsse_write(cmd)
-            time.sleep(self._i2c_delay_sec)
-
-    def _read_pins(self) -> int:
-        self._mpsse_write(b"\x81\x87")
-        data = self._mpsse_read(1)
-        if not data:
-            raise RuntimeError("MPSSE pin read 실패")
-        return data[0]
-
-    def _enqueue_read_pins(self) -> None:
-        """배치 모드에서 핀 읽기 요청을 큐에 추가"""
-        if self._batching:
-            self._batch_buf.extend(b"\x81\x87")
-            self._batch_reads += 1
-        else:
-            raise RuntimeError("배치 모드가 아닙니다.")
+        cmd = bytes([self._MPSSE_SET_BITS_LOW, value & 0xFF, self._I2C_DIR_SDA_OUT])
+        self._mpsse_write(cmd)
 
     def _configure_mpsse(self) -> None:
         if self._ft is None:
@@ -313,67 +304,75 @@ class HardwareManager(QObject):
             self.device_disconnected.emit()
 
     def _i2c_start(self) -> None:
-        self._set_lines(scl_high=True, sda_high=True)
-        self._set_lines(scl_high=True, sda_high=False)
-        self._set_lines(scl_high=False, sda_high=False)
+        """I2C START 조건: SDA High→Low while SCL High"""
+        buf = bytearray()
+        # SDA, SCL 모두 High
+        buf.extend([self._MPSSE_SET_BITS_LOW, self._PIN_SCL | self._PIN_SDA, self._I2C_DIR_SDA_OUT])
+        # SDA Low while SCL High (START)
+        buf.extend([self._MPSSE_SET_BITS_LOW, self._PIN_SCL, self._I2C_DIR_SDA_OUT])
+        # SCL Low (준비)
+        buf.extend([self._MPSSE_SET_BITS_LOW, 0x00, self._I2C_DIR_SDA_OUT])
+        self._mpsse_write(bytes(buf))
 
     def _i2c_stop(self) -> None:
-        self._set_lines(scl_high=False, sda_high=False)
-        self._set_lines(scl_high=True, sda_high=False)
-        self._set_lines(scl_high=True, sda_high=True)
-
-    def _i2c_write_bit(self, bit_val: int) -> None:
-        high = bit_val != 0
-        self._set_lines(scl_high=False, sda_high=high)
-        self._set_lines(scl_high=True, sda_high=high)
-        self._set_lines(scl_high=False, sda_high=high)
-
-    def _i2c_read_bit(self) -> int:
-        self._set_lines(scl_high=False, sda_high=True)
-        self._set_lines(scl_high=True, sda_high=True)
-        pins = self._read_pins()
-        bit = 1 if (pins & self._PIN_SDA) else 0
-        self._set_lines(scl_high=False, sda_high=True)
-        return bit
+        """I2C STOP 조건: SDA Low→High while SCL High"""
+        buf = bytearray()
+        # SDA Low, SCL Low
+        for _ in range(4):
+            buf.extend([self._MPSSE_SET_BITS_LOW, 0x00, self._I2C_DIR_SDA_OUT])
+        # SCL High, SDA Low
+        for _ in range(4):
+            buf.extend([self._MPSSE_SET_BITS_LOW, self._PIN_SCL, self._I2C_DIR_SDA_OUT])
+        # SCL High, SDA High (STOP + idle)
+        for _ in range(4):
+            buf.extend([self._MPSSE_SET_BITS_LOW, self._PIN_SCL | self._PIN_SDA, self._I2C_DIR_SDA_OUT])
+        self._mpsse_write(bytes(buf))
 
     def _i2c_write_byte(self, value: int) -> bool:
-        """1바이트 쓰기 + ACK 읽기 (배치 최적화)"""
-        self._batch_begin()
-        # 8비트 쓰기
-        for b in range(7, -1, -1):
-            high = bool((value >> b) & 0x1)
-            self._set_lines(scl_high=False, sda_high=high)
-            self._set_lines(scl_high=True, sda_high=high)
-            self._set_lines(scl_high=False, sda_high=high)
-        # ACK 읽기: SDA를 해제(high)하고 클럭 펄스 후 읽기
-        self._set_lines(scl_high=False, sda_high=True)
-        self._set_lines(scl_high=True, sda_high=True)
-        self._enqueue_read_pins()
-        self._set_lines(scl_high=False, sda_high=True)
-        resp = self._batch_flush()
-        ack_bit = 1 if (resp[0] & self._PIN_SDA) else 0
-        return ack_bit == 0
+        """1바이트 쓰기 + ACK 읽기 (MPSSE 시프트 엔진)
+
+        CLOCK_DATA_OUT_BYTES_NEG (0x11) 명령으로 8비트를 하드웨어 클럭과 함께 전송.
+        이후 SDA를 입력으로 전환하고 CLOCK_DATA_IN_BITS_POS (0x22)로 ACK 1비트를 읽음.
+        """
+        buf = bytearray()
+        # SDA를 output 방향으로 설정
+        buf.extend([self._MPSSE_SET_BITS_LOW, 0x00, self._I2C_DIR_SDA_OUT])
+        # 8비트 데이터 출력 (falling edge, MSB first, length=0 → 1바이트)
+        buf.extend([self._MPSSE_DATA_OUT_BYTES_NEG, 0x00, 0x00, value & 0xFF])
+        # SDA를 input으로 전환하여 슬레이브 ACK 읽기 준비
+        buf.extend([self._MPSSE_SET_BITS_LOW, 0x00, self._I2C_DIR_SDA_IN])
+        # ACK 1비트 읽기 (rising edge, bit count=0 → 1비트)
+        buf.extend([self._MPSSE_DATA_IN_BITS_POS, 0x00])
+        # 즉시 응답 요청
+        buf.append(self._MPSSE_SEND_IMMEDIATE)
+        self._mpsse_write(bytes(buf))
+        # 응답 읽기: 1바이트 (ACK 비트가 bit0에 위치)
+        resp = self._mpsse_read(1)
+        ack_bit = resp[0] & 0x01
+        return ack_bit == 0  # ACK = SDA Low = 0
 
     def _i2c_read_byte(self, ack: bool) -> int:
-        """1바이트 읽기 + ACK/NACK 쓰기 (배치 최적화)"""
-        self._batch_begin()
-        # 8비트 읽기: SDA 해제, 클럭 펄스마다 핀 읽기
-        for _ in range(8):
-            self._set_lines(scl_high=False, sda_high=True)
-            self._set_lines(scl_high=True, sda_high=True)
-            self._enqueue_read_pins()
-            self._set_lines(scl_high=False, sda_high=True)
-        # ACK/NACK 쓰기
-        ack_high = not ack  # ACK=SDA Low, NACK=SDA High
-        self._set_lines(scl_high=False, sda_high=ack_high)
-        self._set_lines(scl_high=True, sda_high=ack_high)
-        self._set_lines(scl_high=False, sda_high=ack_high)
-        resp = self._batch_flush()
-        val = 0
-        for i in range(8):
-            bit = 1 if (resp[i] & self._PIN_SDA) else 0
-            val = (val << 1) | bit
-        return val
+        """1바이트 읽기 + ACK/NACK 쓰기 (MPSSE 시프트 엔진)
+
+        SDA를 input으로 전환 → CLOCK_DATA_IN_BYTES_POS (0x20)로 8비트 읽기 →
+        SDA를 output으로 전환 → CLOCK_DATA_OUT_BITS_POS (0x12)로 ACK/NACK 1비트 쓰기.
+        """
+        buf = bytearray()
+        # SDA를 input으로 전환
+        buf.extend([self._MPSSE_SET_BITS_LOW, 0x00, self._I2C_DIR_SDA_IN])
+        # 8비트 데이터 읽기 (rising edge, MSB first, length=0 → 1바이트)
+        buf.extend([self._MPSSE_DATA_IN_BYTES_POS, 0x00, 0x00])
+        # SDA를 output으로 전환하여 ACK/NACK 전송
+        ack_byte = 0x00 if ack else 0xFF  # ACK=SDA Low, NACK=SDA High
+        buf.extend([self._MPSSE_SET_BITS_LOW, self._PIN_SDA if not ack else 0x00, self._I2C_DIR_SDA_OUT])
+        # ACK/NACK 1비트 출력 (rising edge, bit count=0 → 1비트)
+        buf.extend([self._MPSSE_DATA_OUT_BITS_POS, 0x00, ack_byte])
+        # 즉시 응답 요청
+        buf.append(self._MPSSE_SEND_IMMEDIATE)
+        self._mpsse_write(bytes(buf))
+        # 응답 읽기: 1바이트 (읽은 데이터)
+        resp = self._mpsse_read(1)
+        return resp[0]
 
     def _i2c_write_transaction(self, payload: bytes) -> None:
         addr_w = (self._slave_address << 1) | 0
